@@ -43,7 +43,8 @@ esac
 say "1/$TOTAL 기본 패키지 설치"
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-  python3 bluez rfkill iw wget gnupg ca-certificates >/dev/null
+  python3 bluez rfkill iw wget gnupg ca-certificates \
+  usb-modeswitch usb-modeswitch-data eject >/dev/null
 
 APP_SRC="$SRC_DIR/exam_guard.py"
 if [ ! -f "$APP_SRC" ]; then
@@ -91,12 +92,55 @@ usermod -aG kismet "$APP_USER"
 install -d -o "$APP_USER" -g "$APP_USER" -m 750 "$APP_HOME" "$APP_HOME/sessions" "$APP_HOME/.kismet"
 
 # ---------------------------------------------------------------------------
-say "4/$TOTAL MT7612U 동글 이름을 $WIFI_IF 로 고정"
+say "4/$TOTAL MT7612U 동글 준비 (드라이버 CD 모드 전환, 이름을 $WIFI_IF 로 고정)"
+install -d -m 755 "$APP_DIR"
+# 일부 MT7612U 동글은 처음에 윈도우 드라이버 CD(0e8d:2870)로 잡힌다.
+# CD를 꺼내면(eject) 와이파이 모드(0e8d:7612)로 바뀐다. usb-modeswitch가 못 할 때를 대비한 예비 수단.
+cat > "$APP_DIR/cd-eject.sh" <<'EOF'
+#!/bin/sh
+# MediaTek 와이파이 동글이 드라이버 CD 모드(USB ID 0e8d:2870)로 잡혔을 때
+# CD를 꺼내 와이파이 모드(0e8d:7612)로 바꾼다. udev가 호출 (install.sh가 생성)
+DEV="/dev/${1:?}"
+[ -b "$DEV" ] || exit 0
+if [ -x /usr/bin/eject ] && /usr/bin/eject "$DEV" 2>/dev/null; then
+  exit 0
+fi
+# eject 명령이 없을 때: 커널 CDROMEJECT(0x5309) 직접 호출
+exec /usr/bin/python3 -c 'import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK)
+fcntl.ioctl(fd, 0x5309)' "$DEV"
+EOF
+chmod 755 "$APP_DIR/cd-eject.sh"
+
 cat > /etc/udev/rules.d/70-exam-guard-wifi.rules <<EOF
+# 드라이버 CD 모드(0e8d:2870)로 잡히면 꺼내서 와이파이 모드로 전환
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sr[0-9]*", ATTRS{idVendor}=="0e8d", ATTRS{idProduct}=="2870", RUN+="$APP_DIR/cd-eject.sh %k"
 # MediaTek MT7612U(mt76x2u) USB 와이파이 동글을 항상 $WIFI_IF 이름으로
 SUBSYSTEM=="net", ACTION=="add", DRIVERS=="mt76x2u", NAME="$WIFI_IF"
 EOF
 udevadm control --reload
+
+# 지금 CD 모드로 꽂혀 있으면 바로 전환
+SWITCHED=0
+for sr in /sys/block/sr*; do
+  [ -e "$sr" ] || continue
+  props="$(udevadm info -q property -p "$sr" 2>/dev/null || true)"
+  if printf '%s\n' "$props" | grep -qx 'ID_VENDOR_ID=0e8d' && printf '%s\n' "$props" | grep -qx 'ID_MODEL_ID=2870'; then
+    echo "  드라이버 CD 모드 동글 발견 → 와이파이 모드로 전환 ($(basename "$sr"))"
+    "$APP_DIR/cd-eject.sh" "$(basename "$sr")" || true
+    SWITCHED=1
+  fi
+done
+if [ "$SWITCHED" = 0 ] && grep -qsx 2870 /sys/bus/usb/devices/*/idProduct; then
+  # CD 장치(sr)가 안 보이면 usb_modeswitch로 직접
+  usb_modeswitch -K -v 0e8d -p 2870 >/dev/null 2>&1 && SWITCHED=1 || true
+fi
+if [ "$SWITCHED" = 1 ]; then
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -e "/sys/class/net/$WIFI_IF" ] && break
+    sleep 1
+  done
+fi
 # NetworkManager가 있으면 동글을 관리 대상에서 뺀다 (모니터 모드 유지)
 if [ -d /etc/NetworkManager ]; then
   install -d /etc/NetworkManager/conf.d
@@ -342,8 +386,15 @@ for d in /sys/class/net/*; do
 done
 [ -n "$WIFI_REPORT" ] || WIFI_REPORT="
    - 와이파이 장치 없음"
-[ -e "/sys/class/net/$WIFI_IF" ] || WIFI_REPORT="$WIFI_REPORT
+if [ ! -e "/sys/class/net/$WIFI_IF" ]; then
+  if grep -qsx 2870 /sys/bus/usb/devices/*/idProduct; then
+    WIFI_REPORT="$WIFI_REPORT
+   * 동글이 아직 드라이버 CD 모드(0e8d:2870)예요. 뺐다 다시 꽂거나 재부팅해 보세요."
+  else
+    WIFI_REPORT="$WIFI_REPORT
    * 동글(MT7612U)이 아직 없어요. 지금은 블루투스 + 내장 와이파이 스캔으로 동작해요."
+  fi
+fi
 
 cat <<EOF
 

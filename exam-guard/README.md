@@ -116,6 +116,9 @@ journalctl -u exam-guard -n 30 --no-pager    # 감독관 화면 로그
 ```
 
 - 화면 위쪽에 「WiFi 동글 수신 중」이 안 뜨면: `lsusb | grep 0e8d`로 동글이 보이는지, 전원이 충분한지 확인하세요.
+- `lsusb`에 **`0e8d:2870`** 이 보이면 동글이 「윈도우 드라이버 CD」 모드로 잡힌 것입니다.
+  설치 스크립트가 넣은 규칙이 꽂을 때마다 자동으로 와이파이 모드(`0e8d:7612`)로 바꿔 줍니다.
+  수동으로 바꾸려면 `sudo eject /dev/sr0` (또는 `sudo usb_modeswitch -K -v 0e8d -p 2870`).
 - 「수집기 연결 안 됨」이 뜨면: `exam-kismet` 로그를 확인하세요.
 
 ## 삭제
@@ -125,7 +128,7 @@ sudo systemctl disable --now exam-guard exam-kismet
 sudo rm -f /etc/systemd/system/exam-guard.service /etc/systemd/system/exam-kismet.service \
            /etc/udev/rules.d/70-exam-guard-wifi.rules /etc/NetworkManager/conf.d/90-exam-guard.conf \
            /etc/xdg/autostart/exam-guard-screen.desktop /usr/share/applications/exam-guard-screen.desktop \
-           /etc/lightdm/lightdm.conf.d/50-exam-guard.conf
+           /etc/lightdm/lightdm.conf.d/50-exam-guard.conf /opt/exam-guard/cd-eject.sh
 sudo rm -rf /opt/exam-guard /etc/exam-guard /var/lib/exam-guard
 sudo userdel examguard
 sudo systemctl daemon-reload
