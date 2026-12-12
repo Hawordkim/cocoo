@@ -57,7 +57,7 @@ sudo bash ~/cocoo-main/exam-guard/install.sh --no-gui
 
 1. Kismet 공식 저장소에서 Kismet 설치 (와이파이·블루투스 수집용)
 2. MT7612U 동글을 항상 `wlmon0`이라는 이름으로 고정 (udev 규칙)
-3. Kismet 설정: 2.4GHz 1~13번 채널과 5GHz 주요 채널 순회, **로그 파일 저장 끔**, 보드 안(127.0.0.1)에서만 접속 허용
+3. Kismet 설정: 2.4GHz 1~13번 채널과 5GHz 주요 채널(80MHz 폭) 순회, **로그 파일 저장 끔**, 보드 안(127.0.0.1)에서만 접속 허용
 4. 전용 사용자(`examguard`)로 서비스 두 개(`exam-kismet`, `exam-guard`) 등록, 부팅 시 자동 실행
 5. (기본) 모니터 화면: Xfce 데스크톱, 한글 글꼴, Chromium 설치 → 자동 로그인 → 감시 화면 전체 화면 실행
    - 자동 로그인 사용자는 `sudo`를 실행한 계정입니다 (Armbian 첫 부팅 때 만든 계정)
@@ -103,6 +103,7 @@ sudo bash ~/cocoo-main/exam-guard/install.sh
 | `local_no_auth` | `true` | 보드 자기 화면(127.0.0.1)에서는 비밀번호 생략. `false`면 항상 비밀번호 |
 | `rssi_threshold` | `-67` | 이보다 강한 신호만 교실 안으로 판단 (dBm) |
 | `data_threshold_bps` | `1500` | 이 이상 오가면 「데이터 송수신」 경고 (바이트/초) |
+| `data_total_threshold` | `20000` | 감시 시작 후 누적으로 이만큼 오가면 「데이터 누적」 경고 (바이트) |
 | `wifi_scan_iface` | `"auto"` | 내장 와이파이 스캔: `"auto"`, 인터페이스 이름(예: `"wlan0"`), `"off"` |
 | `suspicious_keywords` | 목록 | 기기 이름에 이 단어가 있으면 경고 |
 
@@ -144,7 +145,8 @@ sudo rm -f /etc/apt/sources.list.d/kismet.list /usr/share/keyrings/kismet-archiv
 - 인터넷 없이 기기 안에서만 도는 AI나 저장된 자료는 보이지 않습니다.
 - 휴대폰의 **무작위 MAC 주소** 때문에 같은 기기가 다른 기기처럼 보일 수 있습니다.
 - 센서가 한 대라 위치는 신호 세기로 짐작할 뿐, 어느 자리인지는 알 수 없습니다.
-- 동글 하나가 채널을 돌아가며 듣기 때문에 아주 짧은 통신은 놓칠 수 있습니다.
+- 동글 하나가 채널을 돌아가며 듣기 때문에 아주 짧은 통신은 놓칠 수 있고, 순간 통신량(B/s)은 실제보다 작게 잡힙니다.
+  그래서 화면에 **누적 통신량**을 함께 보여 주고, 누적량으로도 경고합니다.
 - MT7612U는 2.4/5GHz만 받습니다. **6GHz** 핫스팟(일부 최신 폰)은 보이지 않습니다.
 - 숨김 SSID의 실제 이름은 감시 중에 누군가 새로 접속할 때만 드러납니다.
 

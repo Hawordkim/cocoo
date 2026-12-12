@@ -54,6 +54,9 @@ DEFAULT_CONFIG = {
     "rssi_threshold": -67,
     # 이 값(바이트/초) 이상 오가면 "데이터 송수신"으로 경보
     "data_threshold_bps": 1500,
+    # 감시 시작 후 이만큼(바이트) 이상 오가면 「데이터 누적」 경보.
+    # 동글이 채널을 돌아가며 들어서 순간 속도는 실제보다 작게 잡히므로 누적량을 함께 본다
+    "data_total_threshold": 20000,
     # 내장 와이파이 스캔: "auto"(자동 선택), 인터페이스 이름(예: "wlan0"), "off"(끄기)
     "wifi_scan_iface": "auto",
     # 스캔 간격(초). 한 번 스캔에 3~5초 걸린다
@@ -403,6 +406,7 @@ class Guard:
             "rssi_threshold": int(cfg["rssi_threshold"]),
             "data_threshold_bps": int(cfg["data_threshold_bps"]),
         }
+        self.data_total_threshold = int(cfg.get("data_total_threshold", 20000))
         self.keywords = [k.lower() for k in cfg.get("suspicious_keywords", [])]
 
         self.mode = "idle"            # idle | baseline | monitoring
@@ -410,6 +414,7 @@ class Guard:
         self.whitelist = {}           # key -> {label, reason, added}
         self.devices = {}             # key -> 현재 보이는 기기 정보
         self.prev = {}                # key -> (t, datasize, peak_bps)
+        self.total = {}               # key -> 감시(또는 기준선) 시작 후 잡힌 데이터 바이트
         self.first_seen = {}          # key -> 이번 세션에서 처음 본 시각
         self.levels = {}              # key -> 이번 감시 중 기록한 최고 단계
         self.revealed = {}            # key -> 이번 감시 중 기록한 숨김 SSID 실제 이름
@@ -510,8 +515,16 @@ class Guard:
 
         # 내장 와이파이 스캔 결과를 합친다 (Kismet이 이미 본 MAC은 Kismet 쪽을 쓴다)
         if self.scanner:
-            seen = {str(d.get("mac") or "").lower() for d in raw if isinstance(d, dict)}
-            raw = raw + [d for d in self.scanner.devices() if d["mac"] not in seen]
+            scan_list = self.scanner.devices()
+            scan_macs = {d["mac"] for d in scan_list}
+            seen = set()
+            for d in raw:
+                if isinstance(d, dict):
+                    m = str(d.get("mac") or "").lower()
+                    seen.add(m)
+                    if m in scan_macs:
+                        d["_also_scan"] = True  # 동글과 내장 스캔 둘 다 본 기기
+            raw = raw + [d for d in scan_list if d["mac"] not in seen]
 
         with self.lock:
             self.kismet_ok, self.kismet_err = kis_ok, kis_err
@@ -604,6 +617,8 @@ class Guard:
         if key in self.prev:
             pt, pds, ppeak = self.prev[key]
             dt = now - pt
+            if datasize >= pds:
+                self.total[key] = self.total.get(key, 0) + (datasize - pds)
             if dt > 0.5 and datasize >= pds:
                 bps = (datasize - pds) / dt
             peak = max(bps, ppeak * 0.6)  # 짧은 순간 송수신도 몇 초간 유지
@@ -642,9 +657,17 @@ class Guard:
             label = f"{manuf} 기기 …{tail}"
         else:
             label = f"이름 없는 기기 …{tail}"
+        # 어느 수신기로 잡혔는지: dongle(외장 동글) / scan(내장 와이파이 스캔) / bt(블루투스)
+        if d.get("source") == "scan":
+            via = ["scan"]
+        elif kind == "bt":
+            via = ["bt"]
+        else:
+            via = ["dongle"] + (["scan"] if d.get("_also_scan") else [])
         v = {
             "key": key,
             "mac": mac,
+            "via": via,
             "mac_short": mac[-8:] if len(mac) >= 8 else mac,
             "kind": kind,
             "kind_label": KIND_LABEL[kind],
@@ -654,6 +677,9 @@ class Guard:
             "label": label,
             "signal": sig,
             "bps": round(peak),
+            "total_bytes": self.total.get(key, 0),
+            "total_str": fmt_bytes(self.total.get(key, 0)),
+            "scan_only": d.get("source") == "scan",
             "bps_str": "측정 불가 (스캔)" if d.get("source") == "scan" else fmt_bytes(peak) + "/s",
             "channel": d.get("channel") or "",
             "random_mac": is_random_mac(mac),
@@ -713,6 +739,9 @@ class Guard:
         if v["bps"] >= self.settings["data_threshold_bps"]:
             reasons.append(f"데이터 송수신 {v['bps_str']}")
             level = "alert"
+        elif v["total_bytes"] >= self.data_total_threshold:
+            reasons.append(f"데이터 누적 {v['total_str']}")
+            level = "alert"
         hay = f"{v['name']} {v['real_ssid']} {v['manuf']}".lower()
         hit = next((k for k in self.keywords if k and k in hay), None)
         if hit:
@@ -730,6 +759,7 @@ class Guard:
             self.whitelist = {}
             self.levels = {}
             self.revealed = {}
+            self.total = {}
             self.mode = "baseline"
             self.baseline_until = time.time() + minutes * 60
             self._event("info", f"기준선 측정 시작 ({minutes:g}분) — 교실을 비워 주세요")
@@ -741,6 +771,7 @@ class Guard:
             self.mode = "monitoring"
             self.levels = {}
             self.revealed = {}
+            self.total = {}
             self.events = []
             self.session_started = time.time()
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -813,6 +844,12 @@ class Guard:
                 if v["level"] in counts:
                     counts[v["level"]] += 1
             overall = "alert" if counts["alert"] else "warn" if counts["warn"] else "ok"
+            aps = {}
+            for v in self.devices.values():
+                if v["kind"] == "ap" and v["mac"]:
+                    aps[v["mac"].lower()] = {k: v[k] for k in (
+                        "key", "mac", "mac_short", "label", "hidden", "whitelisted", "level",
+                        "signal", "channel", "via", "clients")}
             return {
                 "mode": self.mode,
                 "overall": overall if self.mode == "monitoring" else "idle",
@@ -826,6 +863,7 @@ class Guard:
                 "sources": self.sources + ([self.scanner.source_info()] if self.scanner else []),
                 "collector_ok": self.kismet_ok or bool(self.scanner and self.scanner.ok),
                 "devices": devs[:200],
+                "aps": aps,
                 "events": list(reversed(self.events[-200:])),
                 "session_started": now_str(self.session_started) if self.session_started and self.mode == "monitoring" else None,
                 "server_time": now_str(),
@@ -987,8 +1025,8 @@ INDEX_HTML = r"""<!doctype html>
   main { padding: 6px 16px 40px; max-width: 900px; margin: 0 auto; }
   @media (min-width: 1200px) {
     main { max-width: 1680px; }
-    #devs { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 8px; align-items: start; }
-    #devs .dev { margin-bottom: 0; }
+    .groups, .loose { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 10px; align-items: start; }
+    .groups .grp, .loose .dev { margin-bottom: 0; }
   }
   .banner { border-radius: 14px; padding: 18px; color: #fff; margin: 6px 0 12px; }
   .banner .big { font-size: 26px; font-weight: 800; }
@@ -1030,6 +1068,33 @@ INDEX_HTML = r"""<!doctype html>
   .ev.alert { color: var(--alert); font-weight: 600; } .ev.warn { color: #a86a00; }
   .muted { color: var(--muted); } .err { color: var(--alert); }
   h2 { font-size: 15px; margin: 4px 0 8px; }
+  h3 { font-size: 14px; margin: 14px 0 8px; color: var(--muted); }
+  .seg { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+  .seg button { padding: 7px 12px; font-size: 13px; border-radius: 999px; background: #e8ebf1; }
+  .seg button.on { background: var(--ink); color: #fff; }
+  .seg button .n { opacity: .7; margin-left: 4px; }
+  .src { font-size: 11px; padding: 1px 6px; border-radius: 6px; background: #eef1f6; color: var(--muted);
+         margin-left: 6px; vertical-align: 2px; white-space: nowrap; font-weight: 600; }
+  .grp { background: var(--card); border: 1px solid var(--line); border-radius: 12px; margin-bottom: 10px; overflow: hidden; }
+  .grp > .dev { margin: 0; border: 0; border-left: 6px solid var(--info); border-radius: 0;
+                border-bottom: 1px solid var(--line); }
+  .grp > .dev.alert { border-left-color: var(--alert); } .grp > .dev.warn { border-left-color: var(--warn); }
+  .grp > .dev.white { border-left-color: var(--ok); opacity: 1; background: #f7faf8; }
+  .grp.ghost > .dev .t { color: var(--muted); }
+  .kids { position: relative; padding: 2px 10px 6px 30px; }
+  .kids::before { content: ""; position: absolute; left: 16px; top: 0; bottom: 18px; border-left: 2px solid var(--line); }
+  .kid { position: relative; display: flex; gap: 8px; align-items: flex-start; padding: 8px 0; border-bottom: 1px dashed var(--line); }
+  .kid::before { content: ""; position: absolute; left: -14px; top: 17px; width: 10px; border-top: 2px solid var(--line); }
+  .kid:last-child { border-bottom: 0; }
+  .kid .kt { flex: 1; min-width: 0; }
+  .kid .nm { font-weight: 700; word-break: break-all; }
+  .kid .lv { flex: none; margin-top: 1px; }
+  .kid button { flex: none; }
+  .kid .why, .kid .m { font-size: 13px; margin-top: 2px; }
+  .kid .m { color: var(--muted); }
+  .kid.alert .why { color: var(--alert); font-weight: 600; } .kid.warn .why { color: #a86a00; font-weight: 600; }
+  .kid.none { color: var(--muted); font-size: 13px; }
+  .kid.none::before { display: none; }
   label.inline { display: inline-flex; align-items: center; gap: 6px; }
 </style>
 </head>
@@ -1075,6 +1140,7 @@ INDEX_HTML = r"""<!doctype html>
   </div>
 
   <h2>감지된 기기 <span id="devCount" class="muted"></span></h2>
+  <div class="seg" id="viaSeg"></div>
   <div id="devs"></div>
 
   <h2 style="margin-top:16px">기록</h2>
@@ -1112,6 +1178,96 @@ function sigBar(sig) {
 }
 
 const LV = { alert: "경고", warn: "주의", info: "참고", white: "기준선" };
+const RANK = { white: 0, info: 1, warn: 2, alert: 3 };
+const VIA = [["all", "전체"], ["dongle", "외장 동글"], ["scan", "내장 WiFi"], ["bt", "블루투스"]];
+let viaFilter = "all", lastStatus = null;
+try { viaFilter = localStorage.getItem("eg_via") || "all"; } catch (e) {}
+
+function srcTag(d) {
+  const v = d.via || [];
+  const t = v.includes("bt") ? "블루투스" : v.includes("dongle") && v.includes("scan") ? "동글+내장"
+          : v.includes("dongle") ? "동글" : v.includes("scan") ? "내장" : "";
+  return t ? `<span class="src">${t}</span>` : "";
+}
+function traffic(d) {
+  if (d.scan_only) return "통신량 측정 불가 (내장 스캔)";
+  return `통신량 ${esc(d.bps_str)}${d.total_bytes ? ` · 누적 <b>${esc(d.total_str)}</b>` : ""}`;
+}
+function ignoreBtn(d) {
+  return d.whitelisted || !d.key ? "" : `<button class="small" data-ignore="${esc(d.key)}">제외</button>`;
+}
+function metaLine(d) {
+  return `${esc(d.kind_label || "")}${d.manuf && d.name ? " · " + esc(d.manuf) : ""}${d.channel ? " · ch " + esc(d.channel) : ""}` +
+    ` · …${esc(d.mac_short || "")}${d.random_mac ? " (무작위)" : ""}${d.first_seen_str ? " · 처음 " + esc(d.first_seen_str) : ""}`;
+}
+// 와이파이(AP) 카드 + 그 아래 연결된 기기
+function groupCard(g) {
+  const a = g.ap, lv = a.level || "info";
+  const onlyScan = (a.via || []).length === 1 && a.via[0] === "scan";
+  const kids = g.kids.map(d => `
+    <div class="kid ${d.level}">
+      <span class="lv ${d.level}">${LV[d.level] || d.level}</span>
+      <div class="kt">
+        <div class="nm">${esc(d.label)}${srcTag(d)}</div>
+        ${(d.reasons || []).length ? `<div class="why">${esc(d.reasons.map(r => r.endsWith("에 연결됨") ? "이 와이파이에 연결됨" : r).join(", "))}</div>` : ""}
+        <div class="m">${sigBar(d.signal)} · ${traffic(d)} · …${esc(d.mac_short)}${d.random_mac ? " (무작위)" : ""}</div>
+      </div>
+      ${ignoreBtn(d)}
+    </div>`).join("");
+  const empty = onlyScan ? "내장 와이파이 스캔으로는 연결된 기기를 볼 수 없어요 (외장 동글 필요)"
+                         : "지금 보이는 연결 기기 없음";
+  return `
+  <div class="grp${g.ghost ? " ghost" : ""}">
+    <div class="dev ${lv}">
+      <div class="hd">
+        <div class="t"><span class="lv ${lv}">${LV[lv] || lv}</span>${esc(a.label)}${a.hidden ? `<span class="tag">숨김 SSID</span>` : ""}${srcTag(a)}</div>
+        ${g.ghost ? "" : ignoreBtn(a)}
+      </div>
+      ${g.ghost ? `<div class="r muted">기준선 와이파이 (원래 있던 공유기)</div>`
+                : `<div class="r why">${esc((a.reasons || []).filter(r => !r.startsWith("연결된 기기")).join(", "))}</div>`}
+      <div class="r">${sigBar(a.signal)}${g.ghost ? "" : " · " + traffic(a)}${g.kids.length ? ` · 연결 기기 <b>${g.kids.length}</b>대` : ""}</div>
+      ${g.ghost ? "" : `<div class="m">${metaLine(a)}</div>`}
+    </div>
+    <div class="kids">${kids || `<div class="kid none">${empty}</div>`}</div>
+  </div>`;
+}
+function looseCard(d) {
+  return `
+    <div class="dev ${d.level}">
+      <div class="hd">
+        <div class="t"><span class="lv ${d.level}">${LV[d.level] || d.level}</span>${esc(d.label)}${srcTag(d)}</div>
+        ${ignoreBtn(d)}
+      </div>
+      <div class="r why">${esc((d.reasons || []).join(", "))}</div>
+      <div class="r">${sigBar(d.signal)} · ${traffic(d)}</div>
+      ${d.ap_label ? `<div class="m">연결 대상: ${esc(d.ap_label)}</div>` : ""}
+      <div class="m">${metaLine(d)}</div>
+    </div>`;
+}
+function renderDevices(s) {
+  const all = s.devices || [];
+  const count = k => k === "all" ? all.length : all.filter(d => (d.via || []).includes(k)).length;
+  $("viaSeg").innerHTML = VIA.map(([k, t]) =>
+    `<button data-via="${k}" class="${viaFilter === k ? "on" : ""}">${t}<span class="n">${count(k)}</span></button>`).join("");
+  const devs = viaFilter === "all" ? all : all.filter(d => (d.via || []).includes(viaFilter));
+  $("devCount").textContent = `(${devs.length})`;
+
+  const groups = {}, loose = [];
+  devs.filter(d => d.kind === "ap").forEach(a => { groups[a.mac.toLowerCase()] = { ap: a, kids: [] }; });
+  devs.filter(d => d.kind !== "ap").forEach(d => {
+    const m = d.last_bssid;
+    if (m && !groups[m] && s.aps && s.aps[m]) groups[m] = { ap: s.aps[m], kids: [], ghost: true };
+    if (m && groups[m]) groups[m].kids.push(d); else loose.push(d);
+  });
+  const glist = Object.values(groups);
+  const top = g => Math.max(g.ghost ? 0 : (RANK[g.ap.level] || 0), ...g.kids.map(d => RANK[d.level] || 0));
+  glist.sort((x, y) => top(y) - top(x) || y.kids.length - x.kids.length || (y.ap.signal ?? -999) - (x.ap.signal ?? -999));
+
+  let html = "";
+  if (glist.length) html += `<h3>와이파이 신호와 연결된 기기 (${glist.length})</h3><div class="groups">${glist.map(groupCard).join("")}</div>`;
+  if (loose.length) html += `<h3>연결 안 된 기기 · 블루투스 (${loose.length})</h3><div class="loose">${loose.map(looseCard).join("")}</div>`;
+  $("devs").innerHTML = html || `<div class="card muted">표시할 기기가 없어요.</div>`;
+}
 
 function render(s) {
   const b = $("banner");
@@ -1147,19 +1303,8 @@ function render(s) {
     $("dthr").value = s.settings.data_threshold_bps; settingsLoaded = true;
   }
 
-  $("devCount").textContent = `(${s.devices.length})`;
-  $("devs").innerHTML = s.devices.length ? s.devices.map(d => `
-    <div class="dev ${d.level}">
-      <div class="hd">
-        <div class="t"><span class="lv ${d.level}">${LV[d.level] || d.level}</span>${esc(d.label)}${d.hidden ? `<span class="tag">숨김 SSID</span>` : ""}</div>
-        ${d.whitelisted ? "" : `<button class="small" data-ignore="${esc(d.key)}">제외</button>`}
-      </div>
-      <div class="r why">${esc((d.reasons || []).join(", "))}</div>
-      <div class="r">${sigBar(d.signal)} · 통신량 ${esc(d.bps_str)}</div>
-      ${d.kind === "ap" && d.clients ? `<div class="m">연결된 기기 ${d.clients}대 ('연결 대상: ' 표시된 카드 참고)</div>` : ""}
-      ${d.ap_label ? `<div class="m">연결 대상: ${esc(d.ap_label)}</div>` : ""}
-      <div class="m">${esc(d.kind_label)}${d.manuf && d.name ? " · " + esc(d.manuf) : ""}${d.channel ? " · ch " + esc(d.channel) : ""} · …${esc(d.mac_short)}${d.random_mac ? " (무작위)" : ""} · 처음 ${esc(d.first_seen_str)}</div>
-    </div>`).join("") : `<div class="card muted">표시할 기기가 없어요.</div>`;
+  lastStatus = s;
+  renderDevices(s);
 
   $("events").innerHTML = s.events.length ? s.events.map(e =>
     `<div class="ev ${e.level}"><span class="tm">${esc(e.time_str)}</span>${esc(e.text)}</div>`).join("") : `<span class="muted">아직 기록이 없어요.</span>`;
@@ -1200,6 +1345,13 @@ $("btnDelLogs").onclick = async () => {
 };
 $("sound").onchange = () => { if ($("sound").checked) beep(); };
 $("showAll").onchange = refresh;
+$("viaSeg").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-via]");
+  if (!b) return;
+  viaFilter = b.getAttribute("data-via");
+  try { localStorage.setItem("eg_via", viaFilter); } catch (e) {}
+  if (lastStatus) renderDevices(lastStatus);
+});
 
 refresh();
 setInterval(refresh, 2000);

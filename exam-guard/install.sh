@@ -188,6 +188,7 @@ cfg = {
     "window_sec": 30,
     "rssi_threshold": -67,
     "data_threshold_bps": 1500,
+    "data_total_threshold": 20000,
 }
 with open(path, "w", encoding="utf-8") as f:
     json.dump(cfg, f, ensure_ascii=False, indent=2)
@@ -218,7 +219,9 @@ httpd_port=2501
 # 패킷·기기 로그 파일을 남기지 않음 (통신 내용 저장 안 함)
 enable_logging=false
 # MT7612U 동글: 2.4GHz 전 채널(1~13) + 5GHz 핫스팟 주요 채널을 돌아가며 수신
-source=$WIFI_IF:name=WiFi,retry=true,channels="1,2,3,4,5,6,7,8,9,10,11,12,13,36,40,44,48,149,153,157,161,165"
+# 5GHz는 80MHz 폭(VHT80)으로 맞춰야 폰 핫스팟의 넓은 대역 데이터까지 읽을 수 있다
+# (20MHz로만 들으면 비콘은 보여도 실제 데이터가 안 잡혀 통신량이 0으로 나옴)
+source=$WIFI_IF:name=WiFi,retry=true,channels="1,2,3,4,5,6,7,8,9,10,11,12,13,36VHT80,40VHT80,44VHT80,48VHT80,149VHT80,153VHT80,157VHT80,161VHT80,165"
 # 보드 내장 블루투스
 source=hci0:name=Bluetooth,type=linuxbluetooth,retry=true
 EOF
