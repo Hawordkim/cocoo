@@ -19,6 +19,39 @@ say()  { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m[주의] %s\033[0m\n' "$*"; }
 die()  { printf '\033[1;31m[오류] %s\033[0m\n' "$*"; exit 1; }
 
+# apt 출력은 화면 대신 기록 파일로 보내고, 실패하면 고쳐 본 뒤 다시 시도한다
+APT_LOG=/var/log/exam-guard-install.log
+apt_run() {
+  DEBIAN_FRONTEND=noninteractive apt-get -y \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+    "$@" >>"$APT_LOG" 2>&1
+}
+apt_repair() {
+  # 중간에 끊긴 설치(반쯤 설치된 패키지, 깨진 의존성)를 마저 정리
+  DEBIAN_FRONTEND=noninteractive dpkg --configure -a >>"$APT_LOG" 2>&1 || true
+  apt_run -f install || true
+}
+show_apt_error() {
+  printf '\n----- 설치 기록에서 찾은 오류 (%s) -----\n' "$APT_LOG" >&2
+  grep -E '^E:|^W:|dpkg: |error|오류|No space left' "$APT_LOG" | tail -n 15 >&2 || true
+  printf -- '----- 마지막 15줄 -----\n' >&2
+  tail -n 15 "$APT_LOG" >&2
+  printf -- '----------------------------------------------\n' >&2
+}
+apt_install() {
+  apt_run install "$@" && return 0
+  warn "패키지 설치가 꼬였어요. 자동으로 정리한 뒤 한 번 더 시도할게요."
+  apt_repair
+  apt_run install "$@" && return 0
+  show_apt_error
+  return 1
+}
+apt_update() {
+  apt_run update && return 0
+  show_apt_error
+  die "패키지 목록을 받지 못했어요. 인터넷 연결을 확인해 주세요: ping -c 3 deb.debian.org"
+}
+
 WITH_GUI=1
 for arg in "$@"; do
   case "$arg" in
@@ -41,10 +74,12 @@ esac
 
 # ---------------------------------------------------------------------------
 say "1/$TOTAL 기본 패키지 설치"
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-  python3 bluez rfkill iw wget gnupg ca-certificates \
-  usb-modeswitch usb-modeswitch-data eject >/dev/null
+printf '===== %s install.sh =====\n' "$(date '+%F %T')" >>"$APT_LOG"
+apt_repair   # 지난번 설치가 중간에 끊겼다면 먼저 정리
+apt_update
+apt_install python3 bluez rfkill iw wget gnupg ca-certificates \
+  usb-modeswitch usb-modeswitch-data eject \
+  || die "기본 패키지 설치에 실패했어요. 위 오류를 보내 주세요."
 
 APP_SRC="$SRC_DIR/exam_guard.py"
 if [ ! -f "$APP_SRC" ]; then
@@ -65,11 +100,11 @@ wget -qO - https://www.kismetwireless.net/repos/kismet-release.gpg.key \
   | gpg --dearmor > "$KEYRING"
 echo "deb [signed-by=$KEYRING] https://www.kismetwireless.net/repos/apt/release/$CODENAME $CODENAME main" \
   > /etc/apt/sources.list.d/kismet.list
-apt-get update -qq
+apt_update
 # 수집 도구를 setuid로 설치 (Kismet 서버는 root가 아닌 전용 사용자로 실행)
 echo "kismet-capture-common kismet-capture-common/install-setuid boolean true" | debconf-set-selections || true
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-  kismet-core kismet-capture-linux-wifi kismet-capture-linux-bluetooth >/dev/null
+apt_install kismet-core kismet-capture-linux-wifi kismet-capture-linux-bluetooth \
+  || die "Kismet 설치에 실패했어요. 위 오류를 보내 주세요."
 KISMET_BIN="$(command -v kismet)" || die "kismet 설치에 실패했어요."
 
 # setuid 설정을 확실히 적용 (설치 질문 이름이 바뀌었을 때 대비)
@@ -291,13 +326,23 @@ systemctl restart exam-guard.service
 
 # ---------------------------------------------------------------------------
 GUI_NOTE=""
+GUI_OK=0
 if [ "$WITH_GUI" = 1 ]; then
   say "9/9 모니터 화면 설치 (Xfce 데스크톱 + 감시 화면 자동 실행, 몇 분 걸려요)"
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    xserver-xorg x11-xserver-utils dbus-x11 libgl1-mesa-dri \
-    lightdm lightdm-gtk-greeter xfce4 xfce4-terminal \
-    chromium fonts-noto-cjk >/dev/null
+  GUI_OK=1
+  AVAIL_KB="$(df -Pk / | awk 'NR==2 {print $4}')"
+  if ! dpkg -s chromium >/dev/null 2>&1 && [ "${AVAIL_KB:-0}" -lt 1200000 ]; then
+    warn "SD카드 남은 공간이 $(( ${AVAIL_KB:-0} / 1024 ))MB예요. 화면 설치에는 1.2GB 이상 필요해서 건너뛸게요."
+    GUI_OK=0
+  elif ! apt_install xserver-xorg x11-xserver-utils dbus-x11 libgl1-mesa-dri \
+        lightdm lightdm-gtk-greeter xfce4 xfce4-terminal chromium fonts-noto-cjk; then
+    warn "화면(데스크톱) 설치에 실패했어요. 감시 서버는 그대로 돌고 있어서 폰으로 접속하면 쓸 수 있어요."
+    GUI_OK=0
+  fi
+  apt-get clean >/dev/null 2>&1 || true
+fi
 
+if [ "$GUI_OK" = 1 ]; then
   # 감시 화면 실행기: 서버가 뜰 때까지 기다렸다가 Chromium 전체 화면으로 연다
   cat > "$APP_DIR/screen.sh" <<'EOF'
 #!/bin/sh
@@ -366,7 +411,12 @@ fi
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 
 GUI_REPORT=""
-if [ "$WITH_GUI" = 1 ]; then
+if [ "$WITH_GUI" = 1 ] && [ "$GUI_OK" = 0 ]; then
+  GUI_REPORT="
+ 보드 모니터 : 화면 설치를 못 했어요 (위 [주의] 참고). 감시는 폰으로 접속해서 쓰면 돼요.
+               문제를 해결한 뒤 설치 명령을 다시 실행하면 화면도 설치돼요.
+               설치 기록: $APT_LOG"
+elif [ "$GUI_OK" = 1 ]; then
   GUI_REPORT="
  보드 모니터 : 켜면 감시 화면이 전체 화면으로 열려요 ($GUI_NOTE)
                F11 = 전체 화면 끄기/켜기
