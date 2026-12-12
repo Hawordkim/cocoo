@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 시험 무선 감시기 (Exam Guard) 설치 스크립트
-# 사용법: sudo bash install.sh
+# 사용법: sudo bash install.sh            (모니터용 화면까지 설치)
+#         sudo bash install.sh --no-gui   (화면 없이 서버만, 폰으로만 볼 때)
 #   exam_guard.py가 같은 폴더에 있으면 그걸 쓰고, 없으면 GitHub에서 받아요.
 #   저장소: https://github.com/Hawordkim/cocoo/tree/main/exam-guard
 set -euo pipefail
@@ -18,6 +19,17 @@ say()  { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m[주의] %s\033[0m\n' "$*"; }
 die()  { printf '\033[1;31m[오류] %s\033[0m\n' "$*"; exit 1; }
 
+WITH_GUI=1
+for arg in "$@"; do
+  case "$arg" in
+    --no-gui) WITH_GUI=0 ;;
+    --gui)    WITH_GUI=1 ;;
+    -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
+    *) die "모르는 옵션이에요: $arg  (쓸 수 있는 옵션: --no-gui)" ;;
+  esac
+done
+TOTAL=8; [ "$WITH_GUI" = 1 ] && TOTAL=9
+
 [ "$(id -u)" -eq 0 ] || die "sudo bash install.sh 로 실행해 주세요."
 
 . /etc/os-release
@@ -28,7 +40,7 @@ case "$CODENAME" in
 esac
 
 # ---------------------------------------------------------------------------
-say "1/8 기본 패키지 설치"
+say "1/$TOTAL 기본 패키지 설치"
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
   python3 bluez rfkill iw wget gnupg ca-certificates >/dev/null
@@ -45,7 +57,7 @@ if [ ! -f "$APP_SRC" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-say "2/8 Kismet 공식 저장소 추가 및 설치 ($CODENAME)"
+say "2/$TOTAL Kismet 공식 저장소 추가 및 설치 ($CODENAME)"
 KEYRING=/usr/share/keyrings/kismet-archive-keyring.gpg
 rm -f "$KEYRING"
 wget -qO - https://www.kismetwireless.net/repos/kismet-release.gpg.key \
@@ -71,7 +83,7 @@ for cap in /usr/bin/kismet_cap_linux_wifi /usr/bin/kismet_cap_linux_bluetooth; d
 done
 
 # ---------------------------------------------------------------------------
-say "3/8 전용 사용자 ($APP_USER) 준비"
+say "3/$TOTAL 전용 사용자 ($APP_USER) 준비"
 if ! id "$APP_USER" >/dev/null 2>&1; then
   useradd --system --home-dir "$APP_HOME" --create-home --shell /usr/sbin/nologin "$APP_USER"
 fi
@@ -79,12 +91,21 @@ usermod -aG kismet "$APP_USER"
 install -d -o "$APP_USER" -g "$APP_USER" -m 750 "$APP_HOME" "$APP_HOME/sessions" "$APP_HOME/.kismet"
 
 # ---------------------------------------------------------------------------
-say "4/8 MT7612U 동글 이름을 $WIFI_IF 로 고정"
+say "4/$TOTAL MT7612U 동글 이름을 $WIFI_IF 로 고정"
 cat > /etc/udev/rules.d/70-exam-guard-wifi.rules <<EOF
 # MediaTek MT7612U(mt76x2u) USB 와이파이 동글을 항상 $WIFI_IF 이름으로
 SUBSYSTEM=="net", ACTION=="add", DRIVERS=="mt76x2u", NAME="$WIFI_IF"
 EOF
 udevadm control --reload
+# NetworkManager가 있으면 동글을 관리 대상에서 뺀다 (모니터 모드 유지)
+if [ -d /etc/NetworkManager ]; then
+  install -d /etc/NetworkManager/conf.d
+  cat > /etc/NetworkManager/conf.d/90-exam-guard.conf <<EOF
+[keyfile]
+unmanaged-devices=interface-name:$WIFI_IF
+EOF
+  systemctl reload NetworkManager 2>/dev/null || true
+fi
 # 지금 꽂혀 있으면 바로 이름 변경
 for n in /sys/class/net/*; do
   ifname="$(basename "$n")"
@@ -101,7 +122,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-say "5/8 설정 파일 ($CONF)"
+say "5/$TOTAL 설정 파일 ($CONF)"
 install -d -m 750 -o root -g "$APP_USER" "$CONF_DIR"
 if [ -f "$CONF" ]; then
   echo "  기존 설정을 유지해요."
@@ -117,6 +138,7 @@ cfg = {
     "port": 8080,
     "dashboard_user": "teacher",
     "dashboard_pass": "".join(secrets.choice(string.digits) for _ in range(8)),
+    "local_no_auth": True,
     "data_dir": home,
     "poll_sec": 2,
     "window_sec": 30,
@@ -138,7 +160,7 @@ D_PASS="$(read_conf dashboard_pass)"
 D_PORT="$(read_conf port)"
 
 # ---------------------------------------------------------------------------
-say "6/8 Kismet 설정 (로그 파일 저장 끔, 수집원 지정)"
+say "6/$TOTAL Kismet 설정 (로그 파일 저장 끔, 수집원 지정)"
 SITE=/etc/kismet/kismet_site.conf
 if [ -f "$SITE" ] && ! grep -q "Exam Guard" "$SITE"; then
   cp "$SITE" "$SITE.bak.$(date +%Y%m%d%H%M%S)"
@@ -165,12 +187,12 @@ chown "$APP_USER":"$APP_USER" "$APP_HOME/.kismet/kismet_httpd.conf"
 chmod 600 "$APP_HOME/.kismet/kismet_httpd.conf"
 
 # ---------------------------------------------------------------------------
-say "7/8 감시 앱 설치 ($APP_DIR)"
+say "7/$TOTAL 감시 앱 설치 ($APP_DIR)"
 install -d -m 755 "$APP_DIR"
 install -m 755 "$APP_SRC" "$APP_DIR/exam_guard.py"
 
 # ---------------------------------------------------------------------------
-say "8/8 서비스 등록 및 시작"
+say "8/$TOTAL 서비스 등록 및 시작"
 cat > /etc/systemd/system/exam-kismet.service <<EOF
 [Unit]
 Description=Exam Guard - Kismet 무선 신호 수집기
@@ -220,7 +242,91 @@ systemctl restart exam-kismet.service
 sleep 3
 systemctl restart exam-guard.service
 
+# ---------------------------------------------------------------------------
+GUI_NOTE=""
+if [ "$WITH_GUI" = 1 ]; then
+  say "9/9 모니터 화면 설치 (Xfce 데스크톱 + 감시 화면 자동 실행, 몇 분 걸려요)"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    xserver-xorg x11-xserver-utils dbus-x11 libgl1-mesa-dri \
+    lightdm lightdm-gtk-greeter xfce4 xfce4-terminal \
+    chromium fonts-noto-cjk >/dev/null
+
+  # 감시 화면 실행기: 서버가 뜰 때까지 기다렸다가 Chromium 전체 화면으로 연다
+  cat > "$APP_DIR/screen.sh" <<'EOF'
+#!/bin/sh
+# 보드 모니터에 감시 화면을 전체 화면으로 띄운다 (install.sh가 생성)
+PORT=__PORT__
+URL="http://127.0.0.1:$PORT/"
+# 시험 중 화면 보호기·절전으로 꺼지지 않게
+xset s off s noblank -dpms 2>/dev/null || true
+i=0
+while [ "$i" -lt 60 ] && ! python3 -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1)' "$PORT" 2>/dev/null; do
+  i=$((i + 1)); sleep 2
+done
+BROWSER="$(command -v chromium || command -v chromium-browser)"
+exec "$BROWSER" --app="$URL" --start-fullscreen \
+  --user-data-dir="$HOME/.config/exam-guard-screen" \
+  --no-first-run --noerrdialogs --disable-session-crashed-bubble \
+  --password-store=basic --disable-features=Translate \
+  --autoplay-policy=no-user-gesture-required
+EOF
+  sed -i "s/__PORT__/$D_PORT/" "$APP_DIR/screen.sh"
+  chmod 755 "$APP_DIR/screen.sh"
+
+  DESKTOP_ENTRY="[Desktop Entry]
+Type=Application
+Name=시험 무선 감시 화면
+Comment=감독관 화면을 전체 화면으로 엽니다
+Exec=$APP_DIR/screen.sh
+Icon=network-wireless
+Terminal=false
+Categories=Network;"
+  # 로그인하면 자동 실행 + 메뉴에서 다시 열기
+  printf '%s\n' "$DESKTOP_ENTRY" > /etc/xdg/autostart/exam-guard-screen.desktop
+  printf '%s\n' "$DESKTOP_ENTRY" > /usr/share/applications/exam-guard-screen.desktop
+
+  # 자동 로그인할 사용자: sudo를 실행한 사용자, 없으면 UID 1000
+  GUI_USER="${EXAM_GUARD_GUI_USER:-${SUDO_USER:-}}"
+  if [ -z "$GUI_USER" ] || [ "$GUI_USER" = "root" ]; then
+    GUI_USER="$(getent passwd 1000 | cut -d: -f1 || true)"
+  fi
+  install -d /etc/lightdm/lightdm.conf.d
+  if [ -n "$GUI_USER" ] && id "$GUI_USER" >/dev/null 2>&1; then
+    groupadd -f autologin
+    usermod -aG autologin "$GUI_USER"
+    cat > /etc/lightdm/lightdm.conf.d/50-exam-guard.conf <<EOF
+# Exam Guard: 전원을 켜면 바로 감시 화면이 뜨도록 자동 로그인 (install.sh가 생성)
+[Seat:*]
+autologin-user=$GUI_USER
+autologin-user-timeout=0
+autologin-session=xfce
+user-session=xfce
+EOF
+    GUI_NOTE="자동 로그인 사용자 $GUI_USER"
+  else
+    rm -f /etc/lightdm/lightdm.conf.d/50-exam-guard.conf
+    warn "자동 로그인할 사용자를 못 찾았어요. 화면에서 로그인하면 감시 화면이 열려요."
+    GUI_NOTE="로그인 후 자동 실행"
+  fi
+
+  systemctl set-default graphical.target >/dev/null 2>&1 || true
+  systemctl enable lightdm.service >/dev/null 2>&1 || true
+  if ! systemctl is-active --quiet lightdm.service; then
+    systemctl start lightdm.service || warn "화면(lightdm)을 시작하지 못했어요. 재부팅해 보세요: sudo reboot"
+  fi
+fi
+
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+
+GUI_REPORT=""
+if [ "$WITH_GUI" = 1 ]; then
+  GUI_REPORT="
+ 보드 모니터 : 켜면 감시 화면이 전체 화면으로 열려요 ($GUI_NOTE)
+               F11 = 전체 화면 끄기/켜기
+               다시 열기 = 메뉴 > 시험 무선 감시 화면
+               보드 화면에서는 비밀번호를 묻지 않아요
+               처음 설치했다면 한 번 재부팅을 추천해요: sudo reboot"
+fi
 
 # 와이파이 장치 현황 (모니터 모드 가능 여부)
 WIFI_REPORT=""
@@ -251,6 +357,7 @@ cat <<EOF
     sudo systemctl restart exam-guard)
 
  와이파이 장치:$WIFI_REPORT
+$GUI_REPORT
 
  상태 확인   : systemctl status exam-kismet exam-guard
  수집기 로그 : journalctl -u exam-kismet -n 50 --no-pager

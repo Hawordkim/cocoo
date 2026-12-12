@@ -44,6 +44,8 @@ DEFAULT_CONFIG = {
     "port": 8080,
     "dashboard_user": "teacher",
     "dashboard_pass": "",
+    # 보드에 연결한 모니터(127.0.0.1)에서 열 때는 비밀번호를 묻지 않음
+    "local_no_auth": True,
     "data_dir": "/var/lib/exam-guard",
     "poll_sec": 2,
     # 이 시간(초) 안에 신호가 잡힌 기기를 "지금 있는 기기"로 본다
@@ -858,11 +860,28 @@ def make_handler(guard, cfg):
         def log_message(self, fmt, *args):
             pass  # 접속 로그는 남기지 않음
 
+        def _local_screen(self):
+            """보드 자기 화면에서 연 요청인지 (주소와 Host 모두 로컬일 때만)."""
+            if not cfg.get("local_no_auth", True):
+                return False
+            if self.client_address[0] not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                return False
+            port = cfg.get("port", 8080)
+            host = (self.headers.get("Host") or "").lower()
+            return host in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}")
+
         def _authorized(self):
-            if not cfg.get("dashboard_pass"):
+            if not cfg.get("dashboard_pass") or self._local_screen():
                 return True
             got = self.headers.get("Authorization", "")
             return hmac.compare_digest(got.encode(), expected.encode())
+
+        def _same_origin(self):
+            """다른 사이트가 몰래 보낸 POST를 막는다."""
+            origin = self.headers.get("Origin")
+            if not origin or origin == "null":
+                return origin is None
+            return urllib.parse.urlsplit(origin).netloc.lower() == (self.headers.get("Host") or "").lower()
 
         def _deny(self):
             self.send_response(401)
@@ -915,6 +934,8 @@ def make_handler(guard, cfg):
         def do_POST(self):
             if not self._authorized():
                 return self._deny()
+            if not self._same_origin():
+                return self._json({"ok": False, "error": "다른 사이트에서 보낸 요청은 받지 않아요."}, 403)
             data = self._body()
             try:
                 if self.path == "/api/baseline":
@@ -964,6 +985,11 @@ INDEX_HTML = r"""<!doctype html>
   .chip.on { background: #e3f4ea; color: var(--ok); }
   .chip.off { background: #fde8e6; color: var(--alert); }
   main { padding: 6px 16px 40px; max-width: 900px; margin: 0 auto; }
+  @media (min-width: 1200px) {
+    main { max-width: 1680px; }
+    #devs { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 8px; align-items: start; }
+    #devs .dev { margin-bottom: 0; }
+  }
   .banner { border-radius: 14px; padding: 18px; color: #fff; margin: 6px 0 12px; }
   .banner .big { font-size: 26px; font-weight: 800; }
   .banner .sub { opacity: .92; margin-top: 4px; }
@@ -1130,7 +1156,7 @@ function render(s) {
       </div>
       <div class="r why">${esc((d.reasons || []).join(", "))}</div>
       <div class="r">${sigBar(d.signal)} · 통신량 ${esc(d.bps_str)}</div>
-      ${d.kind === "ap" && d.clients ? `<div class="m">연결된 기기 ${d.clients}대 (아래 목록에서 '연결 대상' 확인)</div>` : ""}
+      ${d.kind === "ap" && d.clients ? `<div class="m">연결된 기기 ${d.clients}대 ('연결 대상: ' 표시된 카드 참고)</div>` : ""}
       ${d.ap_label ? `<div class="m">연결 대상: ${esc(d.ap_label)}</div>` : ""}
       <div class="m">${esc(d.kind_label)}${d.manuf && d.name ? " · " + esc(d.manuf) : ""}${d.channel ? " · ch " + esc(d.channel) : ""} · …${esc(d.mac_short)}${d.random_mac ? " (무작위)" : ""} · 처음 ${esc(d.first_seen_str)}</div>
     </div>`).join("") : `<div class="card muted">표시할 기기가 없어요.</div>`;
