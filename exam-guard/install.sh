@@ -29,14 +29,27 @@ apt_run() {
 apt_repair() {
   # 중간에 끊긴 설치(반쯤 설치된 패키지, 깨진 의존성)를 마저 정리
   DEBIAN_FRONTEND=noninteractive dpkg --configure -a >>"$APT_LOG" 2>&1 || true
+  apt_run -f install && return 0
+  # 받아 둔 패키지 파일(.deb)이 깨졌을 수 있으니 지우고 새로 받아서 다시 정리
+  apt-get clean >>"$APT_LOG" 2>&1 || true
   apt_run -f install || true
+}
+run_log() {
+  # 이번 실행에서 쓴 기록만 (지난 실행의 오류는 빼고)
+  local start
+  start="$(grep -n '^===== ' "$APT_LOG" 2>/dev/null | tail -n 1 | cut -d: -f1)"
+  sed -n "${start:-1},\$p" "$APT_LOG"
 }
 show_apt_error() {
   printf '\n----- 설치 기록에서 찾은 오류 (%s) -----\n' "$APT_LOG" >&2
-  grep -E '^E:|^W:|dpkg: |error|오류|No space left' "$APT_LOG" | tail -n 15 >&2 || true
+  run_log | grep -E '^E:|^W:|dpkg: |error|오류|No space left' | tail -n 15 >&2 || true
   printf -- '----- 마지막 15줄 -----\n' >&2
-  tail -n 15 "$APT_LOG" >&2
+  run_log | tail -n 15 >&2
   printf -- '----------------------------------------------\n' >&2
+  if run_log | grep -qiE 'compressed data is corrupt|lzma error|unexpected end of file|Hash Sum mismatch|Input/output error'; then
+    warn "내려받은 파일이 SD카드에서 깨진 흔적이 있어요. SD카드가 불량이거나 전원이 불안정할 수 있어요."
+    warn "전원은 5V 3A 어댑터를 쓰고, 'sudo dmesg | grep -iE \"mmc|i/o error\"'에 오류가 있는지 확인해 보세요."
+  fi
 }
 apt_install() {
   apt_run install "$@" && return 0
